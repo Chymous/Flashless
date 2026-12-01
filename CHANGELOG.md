@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.2.1
+
+- Unsealed Spellbook: when an enemy swaps a summoner spell, the new spell starts ready instead of taking over
+  the old spell's timer. The swapped-out spell keeps cooling down in the background and gets its timer back
+  if it is swapped back in, with at least 10 seconds left after a swapped spell is used, as in game.
+  Enemies running the rune get a "Book" tag, and each swap shows a short notice.
+- Lighter on the game: Flashless now asks League only for the player list and game clock instead of the
+  full game data, which the game rebuilds each time it is asked.
+- Hotkeys respond reliably while the game is busy, and the mouse hook is only active while a mouse button
+  is bound to a hotkey.
+
 ## 1.2.0
 
 - New look for the overlay and Settings: near-black charcoal with warm gold.

@@ -1,5 +1,7 @@
-//! Riot's Live Client Data API (https://127.0.0.1:2999/liveclientdata/allgamedata): enemy champions, levels,
+//! Riot's Live Client Data API (https://127.0.0.1:2999/liveclientdata/...): enemy champions, levels,
 //! items, summoner spells, rune trees and lane positions. It does not expose enemy casts or cooldowns.
+//! Only the light endpoints are polled (playerlist, gamestats, activeplayername): allgamedata makes the game
+//! build its whole state, including every event so far, and polling it shows up as FPS hitches in game.
 
 use crate::data::{GameData, SummonerSpellInfo};
 use crate::tracker::Enemy;
@@ -9,8 +11,10 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-pub const URL: &str = "https://127.0.0.1:2999/liveclientdata/allgamedata";
+const BASE: &str = "https://127.0.0.1:2999/liveclientdata";
 const INSPIRATION_TREE: i64 = 8300;
+/// Unsealed Spellbook keystone (Inspiration): summoner spells can be swapped mid-game.
+const UNSEALED_SPELLBOOK: i64 = 8360;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct LivePlayer {
@@ -27,6 +31,7 @@ pub struct LivePlayer {
     pub spell2_raw: String,
     pub spell2_name: String,
     pub has_inspiration: bool,
+    pub keystone: i64,
 }
 
 #[derive(Clone, Debug)]
@@ -41,12 +46,23 @@ pub struct LiveSnapshot {
 
 fn s(v: &Value, k: &str) -> String { v[k].as_str().unwrap_or_default().to_string() }
 
+/// Parses an allgamedata document (tests compare it with the light endpoints the poller uses).
+#[cfg(test)]
 pub fn parse(json: &str) -> Option<LiveSnapshot> {
     let root: Value = serde_json::from_str(json).ok()?;
-    let players = root["allPlayers"].as_array()?;
-    let game = root.get("gameData")?;
     let me = &root["activePlayer"];
-    let (my_riot, my_name) = (s(me, "riotId"), s(me, "summonerName"));
+    build(root["allPlayers"].as_array()?, root.get("gameData")?, &s(me, "riotId"), &s(me, "summonerName"))
+}
+
+/// Builds a snapshot from the playerlist and gamestats documents and your activeplayername.
+pub fn parse_parts(players_json: &str, stats_json: &str, me: &str) -> Option<LiveSnapshot> {
+    let players: Value = serde_json::from_str(players_json).ok()?;
+    let game: Value = serde_json::from_str(stats_json).ok()?;
+    game.get("gameTime")?;
+    build(players.as_array()?, &game, me, me)
+}
+
+fn build(players: &[Value], game: &Value, my_riot: &str, my_name: &str) -> Option<LiveSnapshot> {
     let my_team = players.iter()
         .find(|p| (!my_riot.is_empty() && s(p, "riotId") == my_riot) || (!my_name.is_empty() && s(p, "summonerName") == my_name))
         .map(|p| s(p, "team"));
@@ -71,6 +87,7 @@ pub fn parse(json: &str) -> Option<LiveSnapshot> {
             item_ids: p["items"].as_array().map(|a| a.iter().filter_map(|i| i["itemID"].as_i64()).collect()).unwrap_or_default(),
             spell1_raw: s1r, spell1_name: s1n, spell2_raw: s2r, spell2_name: s2n,
             has_inspiration: tree("primaryRuneTree") == INSPIRATION_TREE || tree("secondaryRuneTree") == INSPIRATION_TREE,
+            keystone: tree("keystone"),
         });
     }
     Some(LiveSnapshot {
@@ -78,7 +95,7 @@ pub fn parse(json: &str) -> Option<LiveSnapshot> {
         game_mode: s(game, "gameMode"),
         map_number: game["mapNumber"].as_i64().unwrap_or(11) as i32,
         enemies,
-        me: my_riot,
+        me: my_riot.to_string(),
     })
 }
 
@@ -125,6 +142,7 @@ pub fn to_enemy(p: &LivePlayer, data: &GameData, mode: &str) -> Enemy {
         spell1_id: resolve_spell(&p.spell1_raw, &p.spell1_name, data, mode).map(|x| x.id.clone()),
         spell2_id: resolve_spell(&p.spell2_raw, &p.spell2_name, data, mode).map(|x| x.id.clone()),
         has_inspiration: p.has_inspiration,
+        spellbook: p.keystone == UNSEALED_SPELLBOOK,
         ..Default::default()
     }
 }
@@ -155,8 +173,15 @@ pub fn start_poller(tx: Sender<Option<LiveSnapshot>>, wake: Arc<dyn Fn() + Send 
         let Ok(tls) = tls else { return };
         let agent = ureq::AgentBuilder::new().tls_connector(Arc::new(tls)).timeout(Duration::from_secs(2)).build();
         let (mut live, mut failures) = (false, 0);
+        let get = |path: &str| agent.get(&format!("{BASE}/{path}")).call().ok().and_then(|r| r.into_string().ok());
+        // your Riot ID, asked once per game ("Name#TAG", as a JSON string)
+        let mut me = String::new();
         loop {
-            let snap = agent.get(URL).call().ok().and_then(|r| r.into_string().ok()).and_then(|b| parse(&b));
+            // gamestats is tiny and says whether a game is running; only then ask for the players
+            let snap = get("gamestats").and_then(|stats| {
+                if me.is_empty() { me = get("activeplayername").and_then(|b| serde_json::from_str::<String>(&b).ok()).unwrap_or_default(); }
+                parse_parts(&get("playerlist")?, &stats, &me)
+            });
             match snap {
                 Some(s) => {
                     failures = 0;
@@ -168,13 +193,14 @@ pub fn start_poller(tx: Sender<Option<LiveSnapshot>>, wake: Arc<dyn Fn() + Send 
                     failures += 1;
                     if failures >= 2 {
                         live = false;
+                        me.clear();
                         if tx.send(None).is_err() { return; }
                         wake();
                     }
                 }
                 None => {}
             }
-            // allgamedata is built by the game itself, so ask rarely; the overlay clock runs locally in between
+            // the game builds these answers itself, so ask rarely; the overlay clock runs locally in between
             std::thread::sleep(Duration::from_millis(if live { 5000 } else { 3000 }));
         }
     }).expect("spawn live poller");
@@ -250,6 +276,20 @@ mod tests {
         v[1].role = Some("Jg".into());
         complete_roles(&mut v, &d);
         assert!(v[0].role.is_none() && v[1].role.is_none());
+    }
+
+    #[test]
+    fn light_endpoints_give_the_same_snapshot() {
+        let players = [
+            player("Me", "Ahri", "ORDER", "MIDDLE", 9, "Flash", "Ignite", "", 8000),
+            player("Foe1", "Lucian", "CHAOS", "BOTTOM", 8, "Flash", "Barrier", r#"{"itemID":3158}"#, 8300),
+        ];
+        let full = parse(&game(754.2, &players)).unwrap();
+        let stats = r#"{"gameMode":"CLASSIC","gameTime":754.2,"mapName":"Map11","mapNumber":11,"mapTerrain":"Default"}"#;
+        let light = parse_parts(&format!("[{}]", players.join(",")), stats, "Me#NA1").unwrap();
+        assert_eq!(light.enemies, full.enemies);
+        assert_eq!((light.game_time, light.game_mode.as_str(), light.map_number, light.me.as_str()), (754.2, "CLASSIC", 11, "Me#NA1"));
+        assert!(parse_parts("[]", r#"{"errorCode":"RESOURCE_NOT_FOUND"}"#, "").is_none());
     }
 
     #[test]

@@ -45,6 +45,10 @@ pub struct Enemy {
     pub riot_id: String,
     pub extra_summoner_haste: i32,
     pub cooldowns: HashMap<Slot, ActiveCooldown>,
+    /// Runs the Unsealed Spellbook keystone: summoner spells can be swapped mid-game.
+    pub spellbook: bool,
+    /// Spells swapped out (Unsealed Spellbook) whose timers keep running in the background: spell id -> timer.
+    pub parked: HashMap<String, ActiveCooldown>,
 }
 
 impl Enemy {
@@ -273,6 +277,7 @@ impl Tracker {
                     e.runes_known = old.runes_known;
                     if old.runes_known { e.has_inspiration = old.has_inspiration; }
                     e.extra_summoner_haste = old.extra_summoner_haste;
+                    e.parked = old.parked.clone();
                 }
                 sort_by_role(&mut incoming);
             }
@@ -281,14 +286,21 @@ impl Tracker {
         }
         let mut changed = false;
         let mut items_changed = Vec::new();
+        let mut swapped: Vec<(String, Slot)> = Vec::new();
         for fresh in incoming {
             if let Some(cur) = self.enemies.iter_mut().find(|e| e.champion_id == fresh.champion_id) {
                 changed |= cur.level != fresh.level || cur.item_ids != fresh.item_ids || cur.role != fresh.role;
                 if cur.item_ids != fresh.item_ids { items_changed.push(fresh.champion_id.clone()); }
                 cur.level = fresh.level;
                 cur.item_ids = fresh.item_ids;
-                cur.spell1_id = fresh.spell1_id;
-                cur.spell2_id = fresh.spell2_id;
+                cur.spellbook = fresh.spellbook;
+                for (slot, new) in [(Slot::Spell1, fresh.spell1_id), (Slot::Spell2, fresh.spell2_id)] {
+                    if new.is_none() || cur.spell_id(slot) == new.as_deref() { continue; }
+                    if let Some(note) = swap_spell(cur, slot, new.unwrap(), snap.game_time, data) {
+                        swapped.push((cur.champion_id.clone(), slot));
+                        self.note = Some(note);
+                    }
+                }
                 if !cur.runes_known { cur.has_inspiration = fresh.has_inspiration; }
                 cur.riot_id = fresh.riot_id;
                 cur.role = fresh.role;
@@ -298,6 +310,11 @@ impl Tracker {
         let before: Vec<String> = self.enemies.iter().map(|e| e.champion_id.clone()).collect();
         sort_by_role(&mut self.enemies);
         if self.enemies.iter().map(|e| &e.champion_id).ne(before.iter()) { self.undo.clear(); changed = true; }
+        if !swapped.is_empty() {
+            // an undo must not put the old spell's timer on the new spell
+            self.undo.retain(|(_, champ, slot, _)| !swapped.iter().any(|(c, s)| c == champ && s == slot));
+            self.touch_cooldowns();
+        }
         // boots bought (or sold) while a spell is cooling down change the time left on it
         let ctx = GameContext { game_time: snap.game_time, is_live: true, map_number: if snap.map_number == 0 { 11 } else { snap.map_number } };
         let mut timers = false;
@@ -319,6 +336,31 @@ impl Tracker {
         }
         self.touch_cooldowns();
     }
+}
+
+/// The spell in `slot` changed mid-game (Unsealed Spellbook). The outgoing spell's timer keeps running in
+/// the background, as it does in game; the incoming spell starts ready (the game gives it 5 s) or gets its
+/// own running timer back. When a swapped-in spell was just used, the slot returns to its original spell
+/// with at least 10 s left. Returns a note for the UI.
+pub fn swap_spell(e: &mut Enemy, slot: Slot, new: String, now: f64, data: &GameData) -> Option<String> {
+    let old = e.spell_id(slot).map(str::to_string);
+    if old.as_deref() == Some(new.as_str()) || slot == Slot::Quest { return None; }
+    let outgoing = e.cooldowns.remove(&slot);
+    let just_used = outgoing.is_some_and(|c| c.ready_at > now && now - c.started_at < 15.0);
+    if let (Some(id), Some(c)) = (&old, outgoing) {
+        if c.ready_at > now { e.parked.insert(id.clone(), c); }
+    }
+    e.parked.retain(|_, c| c.ready_at > now);
+    if let Some(mut c) = e.parked.remove(&new) {
+        if just_used && c.ready_at < now + 10.0 { c.ready_at = now + 10.0; }
+        e.cooldowns.insert(slot, c);
+    }
+    match slot { Slot::Spell1 => e.spell1_id = Some(new.clone()), _ => e.spell2_id = Some(new.clone()) }
+    let name = |id: &str| data.find_spell(Some(id)).map(|s| s.name.clone()).unwrap_or_else(|| id.to_string());
+    Some(match old {
+        Some(o) => format!("{} swapped {} for {}", e.name, name(&o), name(&new)),
+        None => format!("{} now has {}", e.name, name(&new)),
+    })
 }
 
 /// Lane order for the overlay rows: Top, Jg, Mid, ADC, Sup; enemies without a known role keep their order at the end.
@@ -344,6 +386,63 @@ pub fn test_enemy(champ: &str, level: i32, items: &[i64]) -> Enemy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spellbook_swaps_keep_each_spells_own_timer() {
+        let d = GameData::embedded();
+        let r = CooldownRules::default();
+        let mut t = Tracker::default();
+        let mut lucian = test_enemy("Lucian", 9, &[]);
+        lucian.spellbook = true; // Flash + Barrier
+        t.set_roster(vec![lucian]);
+        assert!(t.register(0, Slot::Spell2, 0.0, 600.0, true, &d, &r)); // Barrier used at 10:00
+        let barrier_ready = t.enemies[0].cooldowns[&Slot::Spell2].ready_at;
+        // swaps Barrier for Ghost at 10:30: Ghost starts ready, Barrier keeps cooling down in the background
+        let note = swap_spell(&mut t.enemies[0], Slot::Spell2, "SummonerHaste".into(), 630.0, &d).unwrap();
+        assert!(note.contains("Barrier") && note.contains("Ghost"), "{note}");
+        assert_eq!(t.enemies[0].spell2_id.as_deref(), Some("SummonerHaste"));
+        assert!(!t.enemies[0].cooldowns.contains_key(&Slot::Spell2));
+        assert_eq!(t.enemies[0].parked["SummonerBarrier"].ready_at, barrier_ready);
+        // Ghost used at 11:00; the slot goes back to Barrier with its own timer
+        assert!(t.register(0, Slot::Spell2, 0.0, 660.0, true, &d, &r));
+        swap_spell(&mut t.enemies[0], Slot::Spell2, "SummonerBarrier".into(), 662.0, &d).unwrap();
+        assert_eq!(t.enemies[0].cooldowns[&Slot::Spell2].ready_at, barrier_ready);
+        assert!(!t.enemies[0].parked.contains_key("SummonerBarrier"));
+        // Flash's timer is untouched, and a swap back after Barrier is up again gives it at least 10 s
+        let mut naut = test_enemy("Nautilus", 9, &[]);
+        naut.spellbook = true;
+        t.set_roster(vec![naut]);
+        t.register(0, Slot::Spell2, 0.0, 600.0, true, &d, &r);
+        swap_spell(&mut t.enemies[0], Slot::Spell2, "SummonerDot".into(), 610.0, &d);
+        t.register(0, Slot::Spell2, 0.0, 1000.0, true, &d, &r); // Ignite used long after Barrier came back
+        swap_spell(&mut t.enemies[0], Slot::Spell2, "SummonerBarrier".into(), 1001.0, &d);
+        assert!(t.enemies[0].cooldowns.get(&Slot::Spell2).is_none(), "Barrier was ready before the swap back");
+        assert!(swap_spell(&mut t.enemies[0], Slot::Spell2, "SummonerBarrier".into(), 1002.0, &d).is_none());
+    }
+
+    #[test]
+    fn live_data_picks_up_a_swap() {
+        let d = GameData::embedded();
+        let r = CooldownRules::default();
+        let mut t = Tracker::default();
+        let player = |s2: &str| crate::live::LivePlayer {
+            champion_raw: "game_character_displayname_Lucian".into(), champion_name: "Lucian".into(), team: "CHAOS".into(),
+            riot_id: "Foe#NA1".into(), position: "BOTTOM".into(), level: 9, item_ids: vec![],
+            spell1_raw: "GeneratedTip_SummonerSpell_SummonerFlash_DisplayName".into(), spell1_name: "Flash".into(),
+            spell2_raw: format!("GeneratedTip_SummonerSpell_{s2}_DisplayName"), spell2_name: String::new(),
+            has_inspiration: true, keystone: 8360,
+        };
+        let snap = |time: f64, s2: &str| LiveSnapshot { game_time: time, game_mode: "CLASSIC".into(), map_number: 11, enemies: vec![player(s2)], me: String::new() };
+        t.apply_live(&snap(600.0, "SummonerBarrier"), &d, &r);
+        assert!(t.enemies[0].spellbook);
+        t.register(0, Slot::Spell2, 0.0, 600.0, true, &d, &r);
+        let rev = t.cooldown_revision;
+        assert!(!t.apply_live(&snap(630.0, "SummonerHaste"), &d, &r));
+        assert_eq!(t.enemies[0].spell2_id.as_deref(), Some("SummonerHaste"));
+        assert!(t.enemies[0].cooldowns.get(&Slot::Spell2).is_none());
+        assert!(t.note.as_deref().is_some_and(|n| n.contains("Ghost")));
+        assert!(t.cooldown_revision > rev);
+    }
 
     #[test]
     fn only_cooldown_edits_trigger_auto_copy() {
@@ -408,7 +507,7 @@ mod tests {
         let r = CooldownRules::default();
         let p = |c: &str, team: &str| live::LivePlayer { champion_raw: format!("game_character_displayname_{c}"), champion_name: c.into(), team: team.into(),
             position: String::new(), level: 6, item_ids: vec![], spell1_raw: String::new(), spell1_name: "Flash".into(), spell2_raw: String::new(),
-            spell2_name: "Heal".into(), has_inspiration: false, riot_id: String::new() };
+            spell2_name: "Heal".into(), has_inspiration: false, keystone: 0, riot_id: String::new() };
         let snap = |enemies: Vec<live::LivePlayer>, t: f64| LiveSnapshot { game_time: t, game_mode: "CLASSIC".into(), map_number: 11, enemies, me: String::new() };
         let mut t = Tracker::default();
         t.apply_live_default(&snap(vec![p("Diana", "CHAOS"), p("Vayne", "CHAOS")], 1000.0), &d);
@@ -430,7 +529,7 @@ mod tests {
         let r = CooldownRules::default();
         let p = |c: &str, id: &str| live::LivePlayer { champion_raw: format!("game_character_displayname_{c}"), champion_name: c.into(), team: "CHAOS".into(),
             position: String::new(), level: 9, item_ids: vec![], spell1_raw: String::new(), spell1_name: "Flash".into(), spell2_raw: String::new(),
-            spell2_name: "Smite".into(), has_inspiration: false, riot_id: id.into() };
+            spell2_name: "Smite".into(), has_inspiration: false, keystone: 0, riot_id: id.into() };
         let snap = |enemies: Vec<live::LivePlayer>, t: f64| LiveSnapshot { game_time: t, game_mode: "CLASSIC".into(), map_number: 11, enemies, me: String::new() };
         for ids in [("V#1", "L#1"), ("", "")] {
             let mut t = Tracker::default();
@@ -506,7 +605,7 @@ mod tests {
         let r = CooldownRules::default();
         let p = |items: Vec<i64>| live::LivePlayer { champion_raw: "game_character_displayname_Diana".into(), champion_name: "Diana".into(), team: "CHAOS".into(),
             position: String::new(), level: 9, item_ids: items, spell1_raw: String::new(), spell1_name: "Flash".into(), spell2_raw: String::new(),
-            spell2_name: "Ignite".into(), has_inspiration: false, riot_id: String::new() };
+            spell2_name: "Ignite".into(), has_inspiration: false, keystone: 0, riot_id: String::new() };
         let snap = |items: Vec<i64>, t: f64| LiveSnapshot { game_time: t, game_mode: "CLASSIC".into(), map_number: 11, enemies: vec![p(items)], me: String::new() };
         let mut t = Tracker::default();
         t.apply_live(&snap(vec![], 100.0), &d, &r);

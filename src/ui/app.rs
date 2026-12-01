@@ -466,7 +466,9 @@ impl App {
                     if !s.me.is_empty() { self.me = s.me.clone(); }
                     let before: Vec<String> = self.tracker.enemies.iter().map(|e| e.champion_id.clone()).collect();
                     let boots_before: Vec<(String, i32)> = self.tracker.enemies.iter().map(|e| (e.champion_id.clone(), boots_haste(e, &self.data).0)).collect();
-                    if self.tracker.apply_live(&s, &self.data, &self.settings.rules) {
+                    let roster_changed = self.tracker.apply_live(&s, &self.data, &self.settings.rules);
+                    self.show_tracker_note(); // e.g. an Unsealed Spellbook swap
+                    if roster_changed {
                         self.filter.reset();
                         if !self.tracker.enemies.iter().any(|e| before.contains(&e.champion_id)) {
                             self.rotate_chat_log();
@@ -717,6 +719,7 @@ impl App {
             if boots > 0 { bits.push((format!("+{boots}"), p.ready)); }
             if e.has_inspiration && !e.cosmic_insight && !e.runes_known { bits.push(("CI?".into(), p.accent)); }
             if e.cosmic_insight { bits.push(("CI".into(), p.ready)); }
+            if e.spellbook { bits.push(("Book".into(), p.secondary)); }
             let look = NameLook { index: i, champion_id: &e.champion_id, name: &e.name, bits, hovered: nresp.hovered() || self.expanded == Some(i) };
             paint_name(ui.painter(), &p, name_rect, &look, portraits);
             for (k, slot) in self.display_slots(i).iter().enumerate() {

@@ -3,7 +3,7 @@
 //! swallowed or changed. Mouse buttons 3, 4 and 5 can be bound (alone or with Ctrl/Alt/Shift).
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, OnceLock};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -32,16 +32,35 @@ fn hook() -> &'static Hook {
 
 pub fn set_paused(p: bool) { hook().paused.store(p, Ordering::Relaxed); }
 
+/// The mouse hook sees every mouse move system-wide, so it is only installed while a mouse button is bound.
+static MOUSE_WANTED: AtomicBool = AtomicBool::new(false);
+/// The hook thread, for asking it to add or remove the mouse hook (0 until it runs).
+static HOOK_THREAD: AtomicU32 = AtomicU32::new(0);
+const WM_UPDATE_MOUSE: u32 = WM_APP + 1;
+
 /// Installs the hook on its own thread (it needs a message loop) and sends action names on `tx`.
 pub fn start(tx: Sender<String>, wake: Arc<dyn Fn() + Send + Sync>) {
     *hook().tx.lock().unwrap() = Some(tx);
     *hook().wake.lock().unwrap() = Some(wake);
     std::thread::Builder::new().name("keyboard-hook".into()).spawn(|| unsafe {
+        use windows::Win32::System::Threading::{GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL};
+        // Windows holds every key press (and, with the mouse hook, every mouse move) until this thread has
+        // looked at it. Flashless runs below normal priority, so without this the game could starve it.
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         let module = GetModuleHandleW(None).unwrap_or_default();
         let Ok(h) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc_), module, 0) else { return };
-        let mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0).ok();
         let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); // create this thread's queue before it is posted to
+        HOOK_THREAD.store(GetCurrentThreadId(), Ordering::SeqCst);
+        let mut mouse: Option<HHOOK> = None;
+        let update_mouse = |mouse: &mut Option<HHOOK>| {
+            let want = MOUSE_WANTED.load(Ordering::SeqCst);
+            if want && mouse.is_none() { *mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), module, 0).ok(); }
+            if !want { if let Some(m) = mouse.take() { let _ = UnhookWindowsHookEx(m); } }
+        };
+        update_mouse(&mut mouse);
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            if msg.message == WM_UPDATE_MOUSE { update_mouse(&mut mouse); continue; }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -61,7 +80,11 @@ pub fn set_bindings(bindings: &std::collections::BTreeMap<String, String>) -> Ve
             _ => failed.push(combo.clone()),
         }
     }
+    let mouse = map.keys().any(|(_, vk)| matches!(*vk, VK_MOUSE3 | VK_MOUSE4 | VK_MOUSE5));
     *hook().bindings.lock().unwrap() = map;
+    MOUSE_WANTED.store(mouse, Ordering::SeqCst);
+    let t = HOOK_THREAD.load(Ordering::SeqCst);
+    if t != 0 { unsafe { let _ = PostThreadMessageW(t, WM_UPDATE_MOUSE, WPARAM(0), LPARAM(0)); } }
     failed
 }
 
